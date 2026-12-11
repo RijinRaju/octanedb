@@ -1,36 +1,64 @@
 """
-OctaneDB - Lightning Fast Vector Database
+OctaneDB - a lightweight, fully local vector database.
 
-A lightweight, high-performance Python vector database library that provides:
-- Fast vector similarity search using HNSW indexing
-- Automatic text embedding generation
-- ChromaDB-compatible API
-- Multiple storage modes (in-memory, persistent, hybrid)
-- Advanced metadata filtering
-- Batch operations for improved performance
+* Incremental HNSW indexing (pure Python, or hnswlib when installed)
+* Built-in text embeddings that load lazily and work offline
+* Metadata filters applied during the search, as dicts or readable strings
+* Keyword (BM25) and hybrid search, plus optional local reranking
+* Crash-safe persistence: write-ahead log, atomic checksummed snapshots,
+  file locking, verify/repair tools
+* A ChromaDB-compatible API and importer
 """
 
+from ._version import __version__
+from .collection import Collection, EmbeddingMismatchError
 from .core import OctaneDB
-from .collection import Collection
-from .index import HNSWIndex, FlatIndex
-from .storage import StorageManager
+from .embeddings import (
+    ChromaCompatibleEmbedder,
+    CrossEncoderReranker,
+    EmbeddingError,
+    FunctionEmbedder,
+    TextEmbedder,
+    clear_model_cache,
+    embed_texts,
+    pull_model,
+)
+from .filters import FilterError, compile_filter, parse_filter_string
+from .index import FlatIndex, HNSWIndex, VectorStore
+from .locking import DatabaseLockedError
 from .query import QueryEngine
+from .storage import CorruptDatabaseError, StorageManager, repair_database, verify_database
+from .text_index import BM25Index, reciprocal_rank_fusion
 from .utils import VectorUtils
-from .embeddings import TextEmbedder, ChromaCompatibleEmbedder, embed_texts
 
-__version__ = "1.0.0"
 __author__ = "Rijin"
-__email__ = "rijinraj856@gmail.com"
 
 __all__ = [
+    "__version__",
     "OctaneDB",
-    "Collection", 
+    "Collection",
     "HNSWIndex",
     "FlatIndex",
+    "VectorStore",
     "StorageManager",
     "QueryEngine",
     "VectorUtils",
     "TextEmbedder",
+    "FunctionEmbedder",
+    "CrossEncoderReranker",
     "ChromaCompatibleEmbedder",
-    "embed_texts"
+    "embed_texts",
+    "pull_model",
+    "clear_model_cache",
+    "BM25Index",
+    "reciprocal_rank_fusion",
+    "compile_filter",
+    "parse_filter_string",
+    "verify_database",
+    "repair_database",
+    "FilterError",
+    "EmbeddingError",
+    "EmbeddingMismatchError",
+    "DatabaseLockedError",
+    "CorruptDatabaseError",
 ]

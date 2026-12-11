@@ -3,204 +3,48 @@ Query engine for advanced filtering and query operations.
 """
 
 import logging
-import re
-from typing import Dict, Any, List, Union, Callable
-from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+from .filters import compile_filter
 
 logger = logging.getLogger(__name__)
 
 
 class QueryEngine:
     """
-    Query engine for advanced filtering and query operations on vector metadata.
-    
-    Supports:
-    - Complex filter expressions
-    - Range queries
-    - Text search
-    - Logical operators
-    - Custom filter functions
+    Metadata query engine (kept for compatibility).
+
+    Filtering is delegated to :mod:`octanedb.filters`, which supports
+    Mongo/ChromaDB-style dicts, string expressions and callables.
     """
-    
+
     def __init__(self):
-        """Initialize the query engine."""
-        self._operators = {
-            "$eq": self._eq,
-            "$ne": self._ne,
-            "$gt": self._gt,
-            "$gte": self._gte,
-            "$lt": self._lt,
-            "$lte": self._lte,
-            "$in": self._in,
-            "$nin": self._nin,
-            "$regex": self._regex,
-            "$exists": self._exists,
-            "$and": self._and,
-            "$or": self._nor,
-            "$not": self._not,
-            "$text": self._text_search
-        }
-        
-        # Text search index for faster text queries
         self._text_index: Dict[str, Dict[str, List[int]]] = {}
-        
-        logger.info("Query engine initialized")
-    
-    def evaluate_filter(self, metadata: Dict[str, Any], filter_expr: Dict[str, Any]) -> bool:
+        self._compiled: Dict[str, Callable] = {}
+
+    def _predicate(self, filter_expr: Any) -> Optional[Callable]:
+        if isinstance(filter_expr, (dict, list, str)):
+            key = repr(filter_expr)
+            if key not in self._compiled:
+                if len(self._compiled) > 256:
+                    self._compiled.clear()
+                spec = {"$and": filter_expr} if isinstance(filter_expr, list) else filter_expr
+                self._compiled[key] = compile_filter(spec)
+            return self._compiled[key]
+        return compile_filter(filter_expr)
+
+    def evaluate_filter(self, metadata: Dict[str, Any], filter_expr: Any) -> bool:
         """
-        Evaluate a filter expression against metadata.
-        
-        Args:
-            metadata: Vector metadata to evaluate
-            filter_expr: Filter expression
-            
-        Returns:
-            True if metadata matches filter, False otherwise
+        Return True if ``metadata`` matches ``filter_expr``.
+
+        Invalid filters raise :class:`octanedb.filters.FilterError` instead of
+        silently matching nothing.
         """
-        try:
-            return self._evaluate_expression(metadata, filter_expr)
-        except Exception as e:
-            logger.error(f"Error evaluating filter: {e}")
-            return False
-    
-    def _evaluate_expression(self, metadata: Dict[str, Any], expr: Any) -> bool:
-        """Evaluate a single expression."""
-        if isinstance(expr, dict):
-            # Handle operator expressions
-            for operator, value in expr.items():
-                if operator in self._operators:
-                    return self._operators[operator](metadata, value)
-                else:
-                    # Direct field comparison
-                    return self._eq(metadata, {operator: value})
-        elif isinstance(expr, list):
-            # Handle list expressions (AND logic)
-            return all(self._evaluate_expression(metadata, item) for item in expr)
-        else:
-            # Simple value comparison
-            return expr is True
-        
-        return False
-    
-    def _eq(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Equality operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            return metadata.get(field) == expected_value
-        return False
-    
-    def _ne(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Not equality operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            return metadata.get(field) != expected_value
-        return False
-    
-    def _gt(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Greater than operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if field_value is not None and expected_value is not None:
-                return field_value > expected_value
-        return False
-    
-    def _gte(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Greater than or equal operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if field_value is not None and expected_value is not None:
-                return field_value >= expected_value
-        return False
-    
-    def _lt(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Less than operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if field_value is not None and expected_value is not None:
-                return field_value < expected_value
-        return False
-    
-    def _lte(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Less than or equal operator."""
-        if isinstance(value, dict):
-            field, expected_value = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if field_value is not None and expected_value is not None:
-                return field_value <= expected_value
-        return False
-    
-    def _in(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """In operator."""
-        if isinstance(value, dict):
-            field, expected_values = next(iter(value.items()))
-            if isinstance(expected_values, list):
-                field_value = metadata.get(field)
-                return field_value in expected_values
-        return False
-    
-    def _nin(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Not in operator."""
-        if isinstance(value, dict):
-            field, expected_values = next(iter(value.items()))
-            if isinstance(expected_values, list):
-                field_value = metadata.get(field)
-                return field_value not in expected_values
-        return False
-    
-    def _regex(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Regex operator."""
-        if isinstance(value, dict):
-            field, pattern = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if isinstance(field_value, str) and isinstance(pattern, str):
-                try:
-                    return bool(re.search(pattern, field_value, re.IGNORECASE))
-                except re.error:
-                    return False
-        return False
-    
-    def _exists(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Exists operator."""
-        if isinstance(value, dict):
-            field, should_exist = next(iter(value.items()))
-            field_exists = field in metadata
-            return field_exists == should_exist
-        return False
-    
-    def _and(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """AND operator."""
-        if isinstance(value, list):
-            return all(self._evaluate_expression(metadata, item) for item in value)
-        return False
-    
-    def _or(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """OR operator."""
-        if isinstance(value, list):
-            return any(self._evaluate_expression(metadata, item) for item in value)
-        return False
-    
-    def _nor(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """NOR operator."""
-        if isinstance(value, list):
-            return not any(self._evaluate_expression(metadata, item) for item in value)
-        return False
-    
-    def _not(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """NOT operator."""
-        return not self._evaluate_expression(metadata, value)
-    
-    def _text_search(self, metadata: Dict[str, Any], value: Any) -> bool:
-        """Text search operator."""
-        if isinstance(value, dict):
-            field, search_text = next(iter(value.items()))
-            field_value = metadata.get(field)
-            if isinstance(field_value, str) and isinstance(search_text, str):
-                return search_text.lower() in field_value.lower()
-        return False
-    
+        predicate = self._predicate(filter_expr)
+        return True if predicate is None else predicate(metadata or {})
+
+    evaluate = evaluate_filter
+
     def build_text_index(self, collection_name: str, metadata_list: List[Dict[str, Any]], vector_ids: List[int]) -> None:
         """
         Build a text search index for faster text queries.
@@ -227,7 +71,7 @@ class QueryEngine:
                             self._text_index[collection_name][field][word] = []
                         self._text_index[collection_name][field][word].append(vector_id)
         
-        logger.info(f"Text index built for collection '{collection_name}'")
+        logger.debug("Text index built for collection %s", collection_name)
     
     def search_text(self, collection_name: str, field: str, query: str) -> List[int]:
         """
@@ -329,20 +173,20 @@ class QueryEngine:
                 if field == "_id":
                     continue
                 
-                if agg["$sum"] in item:
+                if "$sum" in agg and agg["$sum"] in item:
                     if field not in groups[group_key]:
                         groups[group_key][field] = 0
                     groups[group_key][field] += item[agg["$sum"]]
-                elif agg["$avg"] in item:
+                elif "$avg" in agg and agg["$avg"] in item:
                     if field not in groups[group_key]:
                         groups[group_key][field] = {"sum": 0, "count": 0}
                     groups[group_key][field]["sum"] += item[agg["$avg"]]
                     groups[group_key][field]["count"] += 1
-                elif agg["$min"] in item:
+                elif "$min" in agg and agg["$min"] in item:
                     if field not in groups[group_key]:
                         groups[group_key][field] = float('inf')
                     groups[group_key][field] = min(groups[group_key][field], item[agg["$min"]])
-                elif agg["$max"] in item:
+                elif "$max" in agg and agg["$max"] in item:
                     if field not in groups[group_key]:
                         groups[group_key][field] = float('-inf')
                     groups[group_key][field] = max(groups[group_key][field], item[agg["$max"]])
