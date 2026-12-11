@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "octanedb"
-version = "1.0.1"
-description = "A lightweight, high-performance Python vector database library with ChromaDB compatibility"
+version = "1.1.0"
+description = "A lightweight, fully local vector database with built-in embeddings, hybrid search, crash-safe persistence and a ChromaDB-compatible API"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
@@ -22,6 +22,9 @@ keywords = [
     "machine-learning", 
     "ai", 
     "chromadb-compatible",
+    "hybrid-search",
+    "bm25",
+    "rag",
     "hnsw",
     "fast",
     "lightweight"
@@ -52,9 +55,19 @@ dependencies = [
     "sentence-transformers>=2.2.0",
     "transformers>=4.20.0",
     "torch>=1.12.0",
+    "tomli>=1.1.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
+fast = [
+    "hnswlib>=0.7.0",
+]
+onnx = [
+    "sentence-transformers[onnx]>=3.2.0",
+]
+chroma = [
+    "chromadb>=0.4.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
@@ -75,7 +88,7 @@ benchmark = [
     "psutil>=5.8.0",
 ]
 all = [
-    "octanedb[dev,docs,benchmark]"
+    "octanedb[dev,docs,benchmark,fast,onnx,chroma]"
 ]
 
 [project.urls]
