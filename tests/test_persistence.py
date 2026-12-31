@@ -247,6 +247,165 @@ def test_change_embedding_model_survives_crash(tmp_path):
     db.close()
 
 
+@pytest.mark.parametrize("failure", ["nonfinite", "oversized"])
+def test_failed_reembedding_keeps_original_collection(tmp_path, embed, monkeypatch, failure):
+    def other(texts):
+        vectors = np.ones((len(texts), 5), dtype=np.float32)
+        if failure == "nonfinite" and "second" in texts:
+            vectors[texts.index("second"), 0] = np.nan
+        return vectors
+
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path) as db:
+        c = db.create_collection("docs", embedding_function=embed)
+        c.add(ids=["a", "b"], documents=["first", "second"], metadatas=[{"i": 1}, {"i": 2}])
+        db.save()
+        config, rows, embedder = c.config(), c.get(), c.embedder
+        vectors = c.peek()["embeddings"]
+        if failure == "oversized":
+            monkeypatch.setattr("octanedb.wal.MAX_RECORD_BYTES", 1)
+        with pytest.raises(ValueError, match="NaN" if failure == "nonfinite" else "too large"):
+            c.change_embedding_model(embedding_function=other, offline=True)
+        assert c.config() == config and c.embedder is embedder
+        assert c.get() == rows
+        np.testing.assert_array_equal(c.peek()["embeddings"], vectors)
+        assert read_wal(path / "octanedb.wal")[0] == []
+    with OctaneDB(storage_path=path) as db:
+        c = db.get_collection("docs")
+        assert c.config() == config and c.get() == rows
+        np.testing.assert_array_equal(c.peek()["embeddings"], vectors)
+
+
+def test_torn_reembedding_preserves_snapshot_and_prior_writes(tmp_path, embed):
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path, autosave=False) as db:
+        c = db.create_collection("docs", dimension=2)
+        c.add(ids=["a"], documents=["first"], embeddings=[[1, 0]])
+        db.save()
+        c.add(ids=["b"], documents=["second"], embeddings=[[0, 1]])
+        c.change_embedding_model(embedding_function=embed)
+    wal = path / "octanedb.wal"
+    with wal.open("r+b") as fh:
+        fh.truncate(wal.stat().st_size - 1)
+    assert not read_wal(wal)[2]
+    with OctaneDB(storage_path=path) as db:
+        c = db.get_collection("docs")
+        assert c.dimension == 2 and c.get()["documents"] == ["first", "second"]
+        np.testing.assert_array_equal(c.peek()["embeddings"], np.eye(2))
+
+
+@pytest.mark.parametrize("failure", ["partial", "sync"])
+def test_writes_after_failed_reembedding_replay(tmp_path, embed, monkeypatch, failure):
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path, autosave=False) as db:
+        c = db.create_collection("docs", dimension=2)
+        c.add(ids=["a"], documents=["first"], embeddings=[[1, 0]])
+        wal = db._wal
+        write = wal._fh.write
+
+        def fail_write(data):
+            if len(data) <= 8:  # allow the header through
+                return write(data)
+            write(data[:len(data) // 2])
+            raise OSError("partial write")
+
+        def fail_sync():
+            wal._fh.flush()
+            raise OSError("sync failed")
+
+        with monkeypatch.context() as patch:
+            if failure == "partial":
+                patch.setattr(wal._fh, "write", fail_write)
+            else:
+                patch.setattr(wal, "_sync", fail_sync)
+            with pytest.raises(OSError, match="partial write|sync failed"):
+                c.change_embedding_model(embedding_function=embed)
+        c.add(ids=["b"], documents=["second"], embeddings=[[0, 1]])
+    with OctaneDB(storage_path=path) as db:
+        c = db.get_collection("docs")
+        assert c.dimension == 2 and c.get()["documents"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("operation", ["reembed", "drop"])
+def test_failed_wal_rollback_closes_without_checkpoint(tmp_path, embed, monkeypatch, operation):
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path) as db:
+        c = db.create_collection("docs", dimension=2)
+        c.add(ids=["a"], documents=["first"], embeddings=[[1, 0]])
+        db.save()
+        c.add(ids=["b"], documents=["second"], embeddings=[[0, 1]])
+        wal = db._wal
+        write = wal._fh.write
+
+        def short_write(data):
+            return write(data if len(data) <= 8 else data[:len(data) // 2])
+
+        def fail_rollback(path, offset):
+            raise OSError("truncate failed")
+
+        monkeypatch.setattr(wal._fh, "write", short_write)
+        monkeypatch.setattr(wal, "truncate_to", fail_rollback)
+        with pytest.raises(OSError, match="truncate failed"):
+            if operation == "drop":
+                db.delete_collection("docs")
+            else:
+                c.change_embedding_model(embedding_function=embed)
+        assert db.closed
+        with pytest.raises(RuntimeError, match="closed"):
+            c.add(ids=["c"], embeddings=[[1, 1]])
+        with pytest.raises(RuntimeError, match="closed"):
+            c.delete("a")
+        with pytest.raises(RuntimeError, match="closed"):
+            c.clear()
+        with pytest.raises(RuntimeError, match="closed"):
+            db.save()
+    assert not read_wal(path / "octanedb.wal")[2]
+    with OctaneDB(storage_path=path) as db:
+        c = db.get_collection("docs")
+        assert c.dimension == 2 and c.get()["documents"] == ["first", "second"]
+        np.testing.assert_array_equal(c.peek()["embeddings"], np.eye(2))
+
+
+def test_reembedding_keeps_original_text_when_embedder_mutates_input(tmp_path):
+    class Lowercase:
+        dimension = 3
+
+        def embed_texts(self, texts):
+            texts[:] = [text.lower() for text in texts]
+            return np.ones((len(texts), self.dimension))
+
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path, autosave=False) as db:
+        c = db.create_collection("docs", dimension=2)
+        c.add(ids=["a"], documents=["Original"], embeddings=[[1, 0]])
+        c.change_embedding_model(embedding_function=Lowercase())
+        assert c.get_document("a") == "Original"
+    with OctaneDB(storage_path=path) as db:
+        assert db.get_collection("docs").get_document("a") == "Original"
+
+
+@pytest.mark.parametrize("stale_wal", [False, True])
+def test_reembedding_checkpoint(tmp_path, embed, monkeypatch, stale_wal):
+    path = tmp_path / "db"
+    with OctaneDB(storage_path=path) as db:
+        c = db.create_collection("docs", dimension=2, quantization="int8")
+        c.add(ids=["a"], documents=["first"], embeddings=[[1, 0]])
+        db.save()
+        c.add(ids=["b"], documents=["second"], embeddings=[[0, 1]])
+        if stale_wal:
+            # The snapshot was installed, but the process died before WAL reset.
+            monkeypatch.setattr(db._wal, "reset", lambda: None)
+        db.wal_checkpoint_bytes = 1
+        c.change_embedding_model(embedding_function=embed)
+        assert c is db.get_collection("docs")
+        assert bool(read_wal(path / "octanedb.wal")[0]) == stale_wal
+    with OctaneDB(storage_path=path) as db:
+        c = db.get_collection("docs")
+        assert c.embedding_function_name == embed.__name__ and c.quantization == "int8"
+        assert c.get()["ids"] == ["a", "b"]
+        np.testing.assert_allclose(c.peek()["embeddings"], embed(["first", "second"]))
+
+
 def write_v1_file(path, rng):
     vectors = rng.random((4, 3)).astype(np.float32)
     with h5py.File(path, "w") as f:

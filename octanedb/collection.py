@@ -8,6 +8,7 @@ tombstones that are reclaimed by :meth:`Collection.compact`. Nothing is rebuilt
 from scratch on a write.
 """
 
+import copy
 import functools
 import logging
 import re
@@ -244,7 +245,7 @@ class Collection:
         self._bm25: Optional[BM25Index] = None
         self._next_id = 0
         self._lock = threading.RLock()
-        self._log: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._log: Optional[Callable[[Dict[str, Any], Optional[Callable[[], None]]], None]] = None
         self._closed = False
         self._read_only = False
         if self.dimension:
@@ -276,10 +277,12 @@ class Collection:
                 f"Database is open read-only; collection '{self.name}' cannot be modified"
             )
 
-    def _emit(self, op: Dict[str, Any]) -> None:
+    def _emit(self, op: Dict[str, Any], publish: Optional[Callable[[], None]] = None) -> None:
         if self._log is not None:
             op["c"] = self.name
-            self._log(op)
+            self._log(op, publish)
+        elif publish is not None:
+            publish()
 
     def _ensure_store(self, dimension: int) -> VectorStore:
         if self._store is None:
@@ -846,29 +849,32 @@ class Collection:
                 f"Cannot re-embed {len(missing)} record(s) without document text "
                 f"(e.g. {missing[0]!r}); delete them or keep the current model"
             )
-        records = [(self._ids[label], self._metadatas[label], self._documents[label]) for label in labels]
-        previous = (self.embedding_model, dict(self.embedding_options), self._embedding_function,
-                    self.embedding_function_name, self._embedder)
-        self.embedding_model = model_name
-        self.embedding_options.update(options)
-        self._embedding_function = embedding_function
-        self.embedding_function_name = None if embedding_function is None else (
-            getattr(embedding_function, "__name__", None) or type(embedding_function).__name__)
-        self._embedder = None
-        try:
-            new_dim = int(self.embedder.dimension)
-            vectors = (self.embedder.embed_texts([r[2] for r in records]) if records
-                       else np.zeros((0, new_dim), dtype=np.float32))
-        except Exception:
-            (self.embedding_model, self.embedding_options, self._embedding_function,
-             self.embedding_function_name, self._embedder) = previous
-            raise
-        self.dimension = new_dim
-        self.clear(log=False)
-        self._emit({"op": "reset", "config": self.config()})
-        if records:
-            self._put([r[0] for r in records], vectors, [r[1] for r in records],
-                      [r[2] for r in records], mode="add")
+        # Build and validate against fresh storage, keeping the live collection
+        # (including its embedder and indexes) intact until the WAL append succeeds.
+        staged = copy.copy(self)
+        staged.embedding_model = model_name
+        staged.embedding_options = {**self.embedding_options, **options}
+        staged.embedding_function_name = None
+        staged.set_embedding_function(embedding_function)
+        staged.dimension = int(staged.embedder.dimension)
+        if staged.dimension <= 0:
+            raise ValueError("dimension must be a positive integer")
+        staged.clear(log=False)
+        staged._stats = dict(self._stats)
+        staged._next_id = self._next_id
+        if labels:
+            documents = [self._documents[i] for i in labels]
+            vectors = staged.embedder.embed_texts(documents.copy())
+            staged._put([self._ids[i] for i in labels], vectors,
+                        [self._metadatas[i] for i in labels], documents, mode="add", log=False)
+
+        def publish() -> None:
+            # Preserve references held by callers and the owning database.
+            self.__dict__ = staged.__dict__
+
+        state = staged.to_state()
+        state["store"] = {k: pack_array(v) for k, v in state["store"].items()}
+        self._emit({"op": "reembed", "state": state}, publish)
         logger.info("Collection '%s' re-embedded with %s", self.name,
                     model_name or self.embedding_function_name)
 

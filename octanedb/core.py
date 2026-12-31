@@ -8,7 +8,7 @@ import os
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 
 from .collection import Collection, validate_collection_name
@@ -223,7 +223,14 @@ class OctaneDB:
         if not paths.wal.exists():
             return
         records, valid_bytes, clean = read_wal(paths.wal)
-        for record in records:
+        # A crash after installing a snapshot but before clearing its WAL can
+        # leave old-dimension puts ahead of a complete replacement. Those writes
+        # are already included in the replacement and cannot be applied twice.
+        replacements = {r["c"]: i for i, r in enumerate(records) if r.get("op") == "reembed"}
+        for i, record in enumerate(records):
+            if (i < replacements.get(record.get("c"), -1)
+                    and record.get("op") not in ("create_collection", "drop_collection")):
+                continue
             self._apply_record(record)
         if records:
             self._dirty = True
@@ -261,8 +268,13 @@ class OctaneDB:
                 collection._delete_labels(labels, log=False)
         elif op == "clear":
             collection.clear(log=False)
-        elif op == "reset":
-            replacement = self._restore_collection({"config": record["config"]})
+        elif op in ("reset", "reembed"):
+            if op == "reembed":
+                state = dict(record["state"])
+                state["store"] = {k: unpack_array(v) for k, v in state["store"].items()}
+            else:  # Legacy reset followed by a separate put.
+                state = {"config": record["config"]}
+            replacement = self._restore_collection(state)
             collection._release()
             self._collections[name] = replacement
             self._wire(replacement)
@@ -297,13 +309,22 @@ class OctaneDB:
             self._current_collection = collection
         return collection
 
-    def _log_op(self, op: Dict[str, Any]) -> None:
+    def _log_op(self, op: Dict[str, Any], publish: Optional[Callable[[], None]] = None) -> None:
         self._dirty = True
         self._stats["operations_performed"] += 1
-        if self._wal is None:
-            return
-        self._wal.append(op)
-        if self._autosave and self._wal.size > self.wal_checkpoint_bytes:
+        if self._wal is not None:
+            try:
+                self._wal.append(op)
+            except BaseException:
+                if self._wal.closed:
+                    # A failed rollback leaves the WAL tail uncertain. Only a
+                    # fresh open can recover it; never checkpoint this instance.
+                    self._autosave = False
+                    self.close()
+                raise
+        if publish is not None:
+            publish()  # A checkpoint below must see the newly logged collection.
+        if self._wal is not None and self._autosave and self._wal.size > self.wal_checkpoint_bytes:
             self.save()
 
     def _check_open(self) -> None:
@@ -494,13 +515,17 @@ class OctaneDB:
         """Delete a collection and free its memory. Returns False if it did not exist."""
         with self._lock:
             self._check_writable()
-            collection = self._collections.pop(name, None)
+            collection = self._collections.get(name)
             if collection is None:
                 return False
-            self._log_op({"op": "drop_collection", "c": name})
-            collection._release()
-            if self._current_collection is collection:
-                self._current_collection = next(iter(self._collections.values()), None)
+
+            def publish() -> None:
+                del self._collections[name]
+                collection._release()
+                if self._current_collection is collection:
+                    self._current_collection = next(iter(self._collections.values()), None)
+
+            self._log_op({"op": "drop_collection", "c": name}, publish)
             return True
 
     def reset(self) -> None:
