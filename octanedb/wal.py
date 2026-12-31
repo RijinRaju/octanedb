@@ -122,16 +122,33 @@ class WriteAheadLog:
     def size(self) -> int:
         return self.path.stat().st_size if self.path.exists() else 0
 
+    @property
+    def closed(self) -> bool:
+        return self._fh is None or self._fh.closed
+
     def append(self, record: Dict[str, Any]) -> None:
         """Durably append one record."""
-        if self._fh is None:
+        if self.closed:
             raise RuntimeError("write-ahead log is closed")
         payload = msgpack.packb(record, use_bin_type=True)
         if len(payload) >= MAX_RECORD_BYTES:
             raise ValueError("Single write is too large for the write-ahead log; split the batch")
-        self._fh.write(_HEADER.pack(len(payload), zlib.crc32(payload) & 0xFFFFFFFF))
-        self._fh.write(payload)
-        self._sync()
+        start = self._fh.tell()
+        try:
+            header = _HEADER.pack(len(payload), zlib.crc32(payload) & 0xFFFFFFFF)
+            if self._fh.write(header) != len(header) or self._fh.write(payload) != len(payload):
+                raise OSError("Short write to the write-ahead log")
+            self._sync()
+        except BaseException:
+            # A failed sync can leave even a complete record on disk. Remove the
+            # entire failed append before accepting more writes, or stay closed.
+            fh, self._fh = self._fh, None
+            try:
+                fh.close()
+            finally:
+                self.truncate_to(self.path, start)
+            self._open()
+            raise
         self.records_written += 1
 
     def reset(self) -> None:
@@ -146,7 +163,7 @@ class WriteAheadLog:
         self.records_written = 0
 
     def close(self) -> None:
-        if self._fh is not None:
+        if not self.closed:
             try:
                 self._sync()
             finally:
